@@ -144,8 +144,9 @@ def first_row(result):
 
 def engagement_items(result, kind, pid):
     """Comment / reaction rows -> harvest items (type, actor, postId, commentary / reactionType), keyed by the public URL."""
-    # ponytail: reaction row keys are the comment row's (author, author_url, author_headline) plus reaction_type; the
-    # reactions route is paid-only today, so it was not probed live. Unknown keys fall back to the alternatives below.
+    # ponytail: reaction row keys are assumed to be the comment row's (author, author_url, author_headline) plus
+    # reaction_type. Unverified: on 2026-12-22 the routed reactions endpoint had no working route (justoneapi deprecated
+    # the capability, fetchinio paused), so no live reaction row has been seen. Unknown keys fall back to the alternatives below.
     items = []
     for row in output(result).get('comments' if kind == 'comment' else 'reactions') or []:
         if not isinstance(row, dict):
