@@ -1,7 +1,74 @@
-"""Harvest parsing and LinkedIn evidence rules that the core depends on."""
+"""Harvest parsing, treg answer mapping and LinkedIn evidence rules that the core depends on."""
+import json
+import os
 import unittest
+from unittest.mock import patch
 
-from src import evidence, harvest
+from src import company_stage, evidence, harvest, treg
+
+
+class TregTests(unittest.TestCase):
+    def test_post_id_is_the_activity_digits(self):
+        self.assertEqual(treg.post_id('https://www.linkedin.com/posts/jane_hello-world-activity-7540536168615010305-Ab1C?utm=x'), '7540536168615010305')
+        self.assertEqual(treg.post_id('https://www.linkedin.com/feed/update/urn:li:activity:7540536168615010305/'), '7540536168615010305')
+        self.assertEqual(treg.post_id('urn:li:activity:7540536168615010305'), '7540536168615010305')
+        self.assertEqual(treg.post_id('https://www.linkedin.com/feed/update/urn:li:ugcPost:7540536168615010305/'), '')
+        self.assertEqual(treg.post_id('https://www.linkedin.com/in/jane'), '')
+        self.assertEqual(treg.post_id(''), '')
+
+    def test_comment_rows_become_engagers_keyed_by_public_url(self):
+        result = {'output': {'comments': [
+            {'author': 'Jane', 'author_url': 'https://www.linkedin.com/in/Jane-Doe', 'author_headline': 'VP Sales', 'text': 'Great post', 'comment_id': '1'},
+            {'author': 'No URL', 'author_url': None, 'text': 'skipped'}], 'count': 2}, 'raw': {}, '_treg': {}}
+        items = treg.engagement_items(result, 'comment', '7540536168615010305')
+        e = harvest.build_engagers(items)
+        self.assertEqual(len(e), 1)
+        self.assertEqual((e[0]['linkedinUrl'], e[0]['name'], e[0]['position']), ('https://www.linkedin.com/in/jane-doe', 'Jane', 'VP Sales'))
+        self.assertEqual((e[0]['comments'], e[0]['posts_touched']), (['Great post'], ['7540536168615010305']))
+        reaction = treg.engagement_items({'output': {'reactions': [{'author_url': 'https://www.linkedin.com/in/bob', 'reaction_type': 'LIKE'}]}}, 'reaction', 'p')
+        self.assertEqual(harvest.build_engagers(reaction)[0]['reaction_types'], ['LIKE'])
+
+    def test_profile_answer_maps_to_current_roles_with_company_identity(self):
+        result = {'output': {'full_name': 'Bill', 'headline': 'Chair', 'location': 'Seattle, Washington, United States',
+                             'linkedin_url': 'https://www.linkedin.com/in/williamhgates', 'company': 'Gates Foundation', 'title': 'Co-chair', 'about': 'Reader.'},
+                  'raw': {'rows': [{'current_company': 'Gates Foundation', 'current_company_url': 'https://www.linkedin.com/company/gates-foundation',
+                                    'experience': [{'company': 'Gates Foundation', 'title': 'Co-chair', 'is_current': True, 'start_date': '2000', 'location': 'Seattle'},
+                                                   {'company': 'Breakthrough Energy', 'title': 'Founder', 'is_current': True, 'start_date': '2015'},
+                                                   {'company': 'Old Co', 'title': 'Intern', 'is_current': False, 'end_date': '1990'}]}]}}
+        actor = treg.profile_actor(result)
+        roles = evidence.profile_evidence(actor)['current_roles']
+        self.assertEqual([r['company'] for r in roles], ['Gates Foundation', 'Breakthrough Energy'])
+        self.assertEqual(roles[0]['company_linkedin_url'], 'https://www.linkedin.com/company/gates-foundation')
+        self.assertNotIn('company_linkedin_url', roles[1])
+        self.assertEqual(harvest.profile_fields(actor), ('https://www.linkedin.com/in/williamhgates', 'Seattle, Washington, United States', 'Gates Foundation'))
+        self.assertEqual(treg.profile_actor({'output': {'full_name': None}, 'raw': {'rows': []}}), {})
+
+    def test_company_answer_normalizes_to_company_facts(self):
+        result = {'output': {'name': 'Microsoft', 'website': 'https://news.microsoft.com/', 'employees': '10,001+ employees',
+                             'location': 'Redmond, Washington', 'linkedin_url': 'https://www.linkedin.com/company/microsoft', 'description': 'Mission.'},
+                  'raw': {'rows': [{'industry': 'Software Development', 'employees': 229080, 'size': '10,001+ employees', 'headquarters': 'Redmond, Washington', 'about': 'Mission.'}]}}
+        facts = company_stage.normalize(treg.company_item(result))
+        self.assertEqual((facts['name'], facts['industry'], facts['domain'], facts['location']), ('Microsoft', 'Software Development', 'news.microsoft.com', 'Redmond, Washington'))
+        self.assertEqual((facts['headcount'], facts['headcount_source'], facts['source']), ({'min': 10001, 'max': 10 ** 12}, 'declared_band', 'treg_company'))
+        self.assertEqual(treg.items_for('treg.linkedin.company.profile:free', {'output': {'name': None}}), [])
+
+    def test_cli_transport_passes_the_route_cap_and_reads_the_real_charge(self):
+        envelope = json.dumps({'result': {'output': {'comments': []}, 'raw': {}, '_treg': {'charged_micro': 1350}},
+                               '_treg': {'http_status': 200, 'call_id': 'sf1_1', 'charged_micro': 1350}})
+        with patch.dict(os.environ, {'TREG_API_KEY': '', 'TREG_FREE': '1'}), patch.object(treg.subprocess, 'run') as run:
+            run.return_value.stdout = envelope; run.return_value.returncode = 0
+            result, status, charged, call_id = treg.request(treg.endpoint_id('comment'), {'post_id': '1', 'limit': 5}, 0.001)
+        args = run.call_args.args[0]
+        self.assertEqual(args[:4], ['treg', '--json', 'call', 'treg.linkedin.post.comments:free'])
+        self.assertIn('X-Treg-Route-Max-Cost: 0.001', args)
+        self.assertEqual((status, charged, call_id, result['output']), (200, 0.00135, 'sf1_1', {'comments': []}))
+        self.assertEqual(treg.max_cost('treg.linkedin.post.comments:free'), 0.0015)
+
+    def test_rest_answer_reads_the_cost_header_and_refusals_are_known_outcomes(self):
+        result, status, charged, call_id = treg._answer(b'{"output":{"name":"X"},"_treg":{"call_id":"c1"}}', 200, {'x-treg-cost-micro': '990'})
+        self.assertEqual((status, charged, call_id), (200, 0.00099, 'c1'))
+        refused = {'detail': {'error': 'sponsored_over_cap', 'message': 'No free provider can take this request.'}}
+        self.assertEqual(treg.error_text(refused), 'No free provider can take this request.')
 
 
 def actor():

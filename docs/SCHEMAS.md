@@ -48,23 +48,29 @@ A judgment is `{entity_type, entity_id, employment_id, segment, score_context, d
 
 `schema_version: 2`, `name`, `business {website, description, one_liner, best_customers}`, `segments[]`, `offer {cta, lead_magnet}`, `tone`, `constraints`. Each segment has `id`, `name`, `company[]`, `person[]`, `signals[]`. Criteria: `{id, field, operator (equals/one_of/contains/range/semantic), value, mode (mandatory/preferred/excluded), description}`. Signals: `{id, kind, entity, description, evidence_required, max_age_days, mandatory}`. [Example](../examples/client-profile.example.yaml).
 
-## Apify actors
+## treg endpoints
 
-### Posts and engagers: `harvestapi~linkedin-profile-posts` (`--profile`)
+Every call is `POST https://treg.to/call/<endpoint>` (REST with `X-Treg-Token`) or `treg --json call <endpoint> --method POST --data '<json>'` (CLI), always with `X-Treg-Route-Max-Cost`. The answer is `{output, raw, _treg}`; `_treg.charged_micro` (REST: the `x-treg-cost-micro` header) is the real charge and lands in `provider_requests.charged_usd`. Append `:free` to an endpoint id (`TREG_FREE=1`) while the daily free allowance lasts. `src/treg.py` maps each answer to the shapes below so the stages keep reading one format.
 
-Input `{"targetUrls": [profile], "maxPosts", "postedLimit": "24h|week|month", "scrapeReactions", "maxReactions", "scrapeComments", "maxComments", "commentsPostedLimit", "includeReposts": true, "includeQuotePosts": true}`. Output is a flat dataset keyed by `type`: `post`, `reaction` (with `reactionType`, `actor{}`) and `comment` (with `commentary`, `actor{}`). In this mode `actor{}` carries only `id` (opaque `ACoAA...`), `name`, `linkedinUrl`, `position`, `pictureUrl`; the profile stage resolves the rest. About $0.00175 per item.
+### Post id
 
-### One post: `harvestapi~linkedin-post-reactions` and `harvestapi~linkedin-post-comments` (`--post`)
+A post is addressed by its activity id, the digits after `activity-` in `linkedin.com/posts/<slug>-activity-<digits>-<code>` or after `urn:li:activity:` in `/feed/update/urn:li:activity:<digits>/`. `treg.post_id` extracts it; `ugcPost` and `share` URNs are refused because the live reactions route needs the activity id.
 
-Input `{"posts": [url], "maxItems": n, "profileScraperMode": "main"}`. In `main` mode `actor{}` is a full profile: `id`, `name`, `linkedinUrl` (vanity), `publicIdentifier`, `headline`, `location`, `currentPosition[]`, `experience[]`, `about`, and more. `post-reaction` / `post-comment` events cost $0.002 each, plus $0.002 per engager for the main profile.
+### One post: `treg.linkedin.post.comments` and `treg.linkedin.post.reactions` (`--post`)
 
-### Profile resolution: `harvestapi~linkedin-profile-scraper`
+Params `{"post_id": "<digits>", "limit": n}`. `output.comments[]` rows carry `author`, `author_url`, `author_headline`, `author_avatar`, `text`, `comment_id`, `posted_at`, `likes`; `output.reactions[]` rows carry the author fields plus the reaction type. Each row becomes a harvest item `{type, actor{id, name, linkedinUrl, headline, pictureUrl}, postId, commentary | reactionType}` keyed by the canonical public URL; there is no opaque `ACoAA` id. Comments: $0.00135 (crawl4ai) to $0.0295 per call; reactions: $0.0295 (justoneapi; the $0.0015 route was paused on 22 December 2026).
 
-Used by the profile stage for people without a public URL or current roles. Input `{"profileIds": ["ACoAA..."]}` or `{"urls": [...]}` with `"profileScraperMode": "Profile details no email ($4 per 1k)"`. One item per resolved profile: `id`, `originalQuery`, `publicIdentifier`, `linkedinUrl`, `headline`, `location {linkedinText, parsed}`, `currentPosition[] {position, companyName, companyLinkedinUrl, companyId, location, startDate, endDate, description}`, `experience[]`, `about`. $0.004 per profile. The Apify free plan limits this actor to 10 items per run and returns one `{"error": ...}` item above that; such a run is recorded as `unknown`, never as a miss.
+### Recent posts: `treg.linkedin.user.posts` (`--profile`)
 
-### Company enrichment: `harvestapi~linkedin-company`
+Params `{"linkedin_url": profile, "limit": n}`. `output.posts[]` rows carry `url` (with the activity URN), `text`, `posted_at`, `likes`, `comments`, `reposts`, `author`. `--posted-limit` filters on `posted_at` locally; posts without an activity id are skipped. Then one comments and one reactions call per post. $0.00099 to $0.004 per call.
 
-Input `{"companies": [company url]}` or `{"searches": [name]}`. Output company objects with `name`, `linkedinUrl`, `id`, `website`, `employeeCount` / `employeeCountRange`, `industries`, `locations[]`, `description`. The company stage keeps `name`, `linkedin_url`, `linkedin_id`, `domain`, `headcount` (exact or `{min, max}` band), `industry`, `location`, `description`. A search result attaches only when its domain corroborates the saved company.
+### Profile resolution: `treg.linkedin.user.profile`
+
+Used by the profile stage for people with a public URL but no current roles. Params `{"linkedin_url": url}`. `output` carries `full_name`, `headline`, `location`, `about`, `linkedin_url`, `company`, `title`; `raw.rows[0]` adds `current_company`, `current_company_url` and `experience[] {company, title, is_current, start_date, end_date, location}`. Current roles are the `is_current` experience rows; only the role matching `current_company` gets `company_linkedin_url`. A person with only an opaque `ACoAA` id and no URL cannot be looked up. About $0.0014 per success.
+
+### Company enrichment: `treg.linkedin.company.profile`
+
+Params `{"linkedin_url": company url}`. `output` carries `name`, `description`, `website`, `followers`, `employees` (a band such as `51-200 employees`), `location`, `linkedin_url`; `raw.rows[0]` adds `industry`, `employees` (a count), `size`, `headquarters`, `about`. The company stage keeps `name`, `linkedin_url`, `domain`, `headcount` (exact or `{min, max}` band), `industry`, `location`, `description` with `source: treg_company`. Companies are looked up by URL only; there is no name search. About $0.001 per success.
 
 ### Current roles
 

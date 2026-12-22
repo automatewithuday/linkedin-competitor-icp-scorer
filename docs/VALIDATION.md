@@ -1,5 +1,17 @@
 # Qualification core: live sample validation
 
+## 22 December 2026: treg data layer, free tier
+
+Collection moved from Apify to treg. Checked end to end on one public LinkedIn post with `TREG_FREE=1` and `TREG_MAX_COST=0.001` on every call, so nothing beyond the daily free allowance could be charged.
+
+- `src.harvest --post ... --max-reactions 0 --max-comments 5`: one `treg.linkedin.post.comments:free` call, 5 comment rows, 5 unique engagers with public URLs and names.
+- `run.py --skip-harvest --profile-max-lookups 5 --company-max-lookups 5`: five `treg.linkedin.user.profile:free` calls resolved all five people's current roles; two of the five current employers carried a company page URL and two `treg.linkedin.company.profile:free` calls enriched them (industry, headcount band, description). Three employers stayed unresolved: no URL, no name search.
+- Ledger: 8 `provider_requests` rows with provider `treg`, each with its call id and `charged_usd`; total charged $0.0000, total reserved $0.008.
+- Reactions were not collected: the only live reactions route (justoneapi, $0.0295 a call) costs more than the $0.01 free-call ceiling, so `treg.linkedin.post.reactions:free` returned `sponsored_over_cap` and a paid call was outside this check's budget.
+- The example ICP was not calibrated, so all five rows exported as `needs_review` and the qualified-only CSV held only its header.
+
+## 20 October 2026: Apify sample
+
 Validated on 20 October 2026 with a fresh, bounded collection from one LinkedIn post. Customer targeting rules, lead identities, raw responses and credentials remain local and are excluded from this repository.
 
 ## Sample and results

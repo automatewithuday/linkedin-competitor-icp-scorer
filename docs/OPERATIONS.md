@@ -10,7 +10,7 @@ cp .env.example .env
 uv run python -m src.profiles intake --profile my-buyers
 ```
 
-Fill keys in your editor; never put them into chat or committed files. Only APIFY_TOKEN is required for collection. GETLEADS_API_KEY enables optional gap-filling.
+Fill keys in your editor; never put them into chat or committed files. Collection needs treg: `treg login` once with the CLI, or TREG_API_KEY for the REST path. GETLEADS_API_KEY enables optional gap-filling. TREG_FREE=1 spends the daily free allowance first; TREG_MAX_COST overrides the per-call cap.
 
 The interview saves each answer in SQLite, so an interrupted session resumes with the same command. Claude Code's `/setup` drives the same state one question at a time:
 
@@ -68,18 +68,18 @@ uv run run.py --slug example-2026-10-20 \
 
 A post link collects only that post. Use `--profile` for a personal profile's recent posts; company pages are not engagement targets. `--sample` allows provisional collection before calibration: one post, at most 10 reactions and no comments, capped at $0.10. Without `--sample`, a new harvest requires a locked ICP.
 
-`--dry-run` prints what would be spent and makes no calls: the harvest limits and hard cap, then the profile and company lookup caps (with candidate counts once engagers are saved). Remove `--dry-run` for an authorized collection. Raw responses are persisted before parsing. Missing person URLs/current roles are resolved before companies. Company enrichment uses current employment IDs/URLs first and bounded name search only when needed; name-only matches never transfer account facts. Shared companies are enriched once. Complete search responses are reused. `--getleads` optionally fills required gaps through person LinkedIn URLs; company facts attach only with corroborated company identity/domain. Incidental emails remain separately stored and unverified.
+`--dry-run` prints what would be spent and makes no calls: the harvest limits and hard cap, then the profile and company lookup caps (with candidate counts once engagers are saved). Remove `--dry-run` for an authorized collection. Raw responses are persisted before parsing. Missing person URLs/current roles are resolved before companies. Company enrichment looks up the company page URL from current employment; a company with no URL is never searched by name, so its facts stay missing until a URL is found (the profile stage or `--getleads` can supply one). Shared companies are enriched once. Complete search responses are reused. `--getleads` optionally fills required gaps through person LinkedIn URLs; company facts attach only with corroborated company identity/domain. Incidental emails remain separately stored and unverified.
 
 Default durable limits:
 
 | Stage | Limit |
 |---|---|
-| Engagement harvest | $1 combined hard cap; sample cap $0.10 |
-| Person/profile resolution | 10 lookups, $0.25 reserved hard cap total |
-| Company enrichment/search | 10 lookups, $0.25 reserved hard cap total |
+| Engagement harvest | $1 combined hard cap; sample cap $0.10; one call per post per kind at the catalog price (comments $0.0015, reactions $0.03) |
+| Person/profile resolution | 10 lookups, $0.25 reserved hard cap total; $0.0015 reserved per call |
+| Company enrichment | 10 lookups, $0.25 reserved hard cap total; $0.002 reserved per call |
 | GetLeads, when requested | 100 submitted identities per slug |
 
-Override with `--harvest-max-usd`, `--profile-max-lookups`, `--profile-max-usd`, `--company-max-lookups`, `--company-max-usd`, and `--max-lookups`. Profile/company requests each reserve at most $0.02 within the total cap; actual provider charges and returned coverage may differ. Unknown submissions require checking the provider before `--retry-unknown`; remote run IDs allow resuming a known run without paying for a new POST. Misses and completed provider responses are reused for 30 days. Failed/unknown submissions count toward persistent limits.
+Override with `--harvest-max-usd`, `--profile-max-lookups`, `--profile-max-usd`, `--company-max-lookups`, `--company-max-usd`, and `--max-lookups`. Each request reserves the endpoint's catalog price within the total cap and records the real charge afterwards (`charged_usd`); returned coverage may differ. Unknown outcomes (network failure, no answer) require checking `treg audit` before `--retry-unknown`; a refusal with a known outcome is retried on the next run. Misses and completed provider responses are reused for 30 days. Failed/unknown submissions count toward persistent limits.
 
 For a strict offline replay, disable enrichment explicitly:
 
@@ -169,7 +169,7 @@ provider_requests → raw_records (immutable)
               current_assessments → qualified_leads VIEW
 ```
 
-`apify_records` and `getleads_records` are separate provider views over the same evidence store. Normalized records can reference their original raw source. Employment and assessment dependencies prevent old-employer facts or stale scores from qualifying a person. Raw data and assessments remain available after rejection, restart or rule changes. Signal event dates, collection dates, incidental emails and campaign history stay separate from fit evidence.
+`treg_records` and `getleads_records` (and `apify_records` for databases collected before treg) are separate provider views over the same evidence store. Normalized records can reference their original raw source. Employment and assessment dependencies prevent old-employer facts or stale scores from qualifying a person. Raw data and assessments remain available after rejection, restart or rule changes. Signal event dates, collection dates, incidental emails and campaign history stay separate from fit evidence.
 
 ## Validation
 
