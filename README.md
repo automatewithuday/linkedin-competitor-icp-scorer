@@ -1,5 +1,7 @@
 # LinkedIn Competitor ICP Scorer
 
+Full walkthrough: [martechs.io/playbooks/linkedin-competitor-icp-scorer](https://martechs.io/playbooks/linkedin-competitor-icp-scorer?utm_source=github&utm_medium=referral&utm_campaign=readme&utm_content=linkedin-competitor-icp-scorer)
+
 **Turn a competitor's LinkedIn post engagers into a list qualified against your buyers.**
 
 Define your ICP through a guided conversation. The workflow saves the source data, checks each company first, then checks whether the person is the right buyer at that company. Every decision includes a reason.
