@@ -1,36 +1,40 @@
-"""Harvest LinkedIn post engagers via Apify.
+"""Harvest LinkedIn post engagers through treg.
 
---profile URL: runs harvestapi/linkedin-profile-posts (reactions+comments ON) over the profile's recent posts.
---post URL:    runs harvestapi/linkedin-post-reactions + linkedin-post-comments on that ONE post (lnkd.in links resolved),
-               profileScraperMode=main so engagers carry vanity URL, location and company (profile mode stays opaque; the profile stage resolves ids later).
-Both parse the flat dataset by `type` and emit:
-  - <output-dir>/<slug>/posts.json     : the profile's posts
-  - <output-dir>/<slug>/engagers.json  : unique engagers keyed by actor.id
+--post URL:    harvestapi.linkedin.post.reactions (paged, 50 a page) + treg.linkedin.post.comments on that ONE post (lnkd.in links resolved).
+--profile URL: treg.linkedin.user.posts for the profile's recent posts, then reactions + comments per post.
+Commenters carry the public URL, name and headline; reactors carry the opaque /in/ACoAA id, name and position.
+The profile stage resolves current employment (and the public URL for reactors) later.
+Both emit:
+  - <output-dir>/<slug>/posts.json     : the posts collected
+  - <output-dir>/<slug>/engagers.json  : unique engagers keyed by public URL
 """
 import argparse
 import json
 import os
 import sys
-import time
-import urllib.request
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 import requests
 from dotenv import load_dotenv
 try:
+    from . import treg
     from .common import location_text
     from .evidence import profile_evidence
 except ImportError:
+    import treg
     from common import location_text
     from evidence import profile_evidence
 
 load_dotenv()
 
-ACTOR = "harvestapi~linkedin-profile-posts"
-POST_ACTORS = {"reaction": "harvestapi~linkedin-post-reactions", "comment": "harvestapi~linkedin-post-comments"}
-POST_ITEM_USD = 0.002  # HarvestAPI pay-per-event price for both post actors; used only for the spend cap
-POST_PROFILE_USD = 0.002  # extra "main-profile" event per engager with profileScraperMode=main
+ENDPOINTS = treg.ENDPOINTS
+POSTED_DAYS = {'24h': 1, 'week': 7, 'month': 30}
+
+
+class BudgetExceeded(RuntimeError):
+    pass
 
 
 def resolve_post(url: str) -> str:
@@ -54,34 +58,6 @@ def resolve_post(url: str) -> str:
     return urlunsplit(("https", "www.linkedin.com", p.path, "", ""))
 
 
-def load_token() -> str:
-    tok = os.environ.get("APIFY_TOKEN") or os.environ.get("APIFY_API_KEY") or ""
-    if not tok:
-        sys.exit("No Apify token found. Set APIFY_TOKEN in your .env file.")
-    return tok
-
-
-def post_run(actor: str, payload: dict, token: str, max_usd: float | None = None) -> dict:
-    url = f"https://api.apify.com/v2/acts/{actor}/runs?token={token}"
-    if max_usd is not None:
-        url += f"&maxTotalChargeUsd={max_usd:.2f}"
-    body = json.dumps(payload).encode()
-    req = urllib.request.Request(
-        url, data=body, headers={"Content-Type": "application/json"}, method="POST"
-    )
-    return json.loads(urllib.request.urlopen(req, timeout=45).read())["data"]
-
-
-def get_run(run_id: str, token: str) -> dict:
-    url = f"https://api.apify.com/v2/actor-runs/{run_id}?token={token}"
-    return json.loads(urllib.request.urlopen(url, timeout=45).read())["data"]
-
-
-def get_items(dataset_id: str, token: str) -> list:
-    url = f"https://api.apify.com/v2/datasets/{dataset_id}/items?token={token}&format=json"
-    return json.loads(urllib.request.urlopen(url, timeout=45).read())
-
-
 def is_vanity_url(url: str) -> bool:
     """True if url is a real /in/ vanity URL (not an opaque ACoAA fsd_profile fallback)."""
     if not url or "/in/" not in url:
@@ -90,7 +66,7 @@ def is_vanity_url(url: str) -> bool:
 
 
 def profile_fields(actor: dict) -> tuple:
-    """(url, location, company) from a post actor's `actor`; main mode carries publicIdentifier/location/currentPosition."""
+    """(url, location, company) from an actor; a publicIdentifier beats an opaque URL, the first current role gives the company."""
     url = actor.get("linkedinUrl")
     if not is_vanity_url(url) and actor.get("publicIdentifier"):
         url = "https://www.linkedin.com/in/" + actor["publicIdentifier"]
@@ -170,96 +146,103 @@ def build_engagers(items: list) -> list:
     return out
 
 
-def build_posts(items: list) -> list:
-    posts = []
-    for it in items:
-        if it.get("type") != "post":
-            continue
-        posts.append({
-            "postId": it.get("id"),
-            "url": it.get("linkedinUrl"),
-            "content": it.get("content"),
-            "engagement": it.get("engagement"),
-        })
-    return posts
-
-
-def claim_harvest(con, coredb, actor, payload, slug, charge_cap):
-    identity=coredb.fingerprint([slug,actor,payload])
+def claim_harvest(con, coredb, endpoint, params, slug, charge_cap):
+    """-> (request row, start). A completed identical call replays; pending/unknown holds unless CORE_RETRY_UNKNOWN=1."""
+    identity=coredb.fingerprint([slug,endpoint.split(':')[0],params])
     with con:
         con.execute('BEGIN IMMEDIATE')
-        old=con.execute("SELECT * FROM provider_requests WHERE provider='apify' AND purpose='harvest' AND identity=? ORDER BY id DESC LIMIT 1",(identity,)).fetchone()
+        old=con.execute("SELECT * FROM provider_requests WHERE provider='treg' AND purpose='harvest' AND identity=? ORDER BY id DESC LIMIT 1",(identity,)).fetchone()
         retry=os.getenv('CORE_RETRY_UNKNOWN')=='1'
-        if old and not (retry and old['status'] in ('pending','unknown')):
+        if old and (old['status']=='complete' or (old['status'] in ('pending','unknown') and not retry)):
             return dict(old),False
         cap=charge_cap or 0
         budget=float(os.getenv('CORE_HARVEST_BUDGET') or cap or 1)
         used=con.execute("SELECT COALESCE(SUM(charge_cap),0) FROM provider_requests WHERE purpose='harvest' AND run_slug=?",(slug,)).fetchone()[0]
         if used+cap>budget+1e-9:
-            raise RuntimeError('Harvest budget already reserved; review previous requests before increasing the cap')
+            raise BudgetExceeded('Harvest budget already reserved; review previous requests before increasing the cap')
         con.execute('INSERT OR IGNORE INTO core_runs(slug,created_at) VALUES (?,?)',(slug,coredb.ledger.now()))
         rid=con.execute('INSERT INTO provider_requests(provider,purpose,identity,run_slug,request_json,status,submitted_at,charge_cap) '
-                        "VALUES ('apify','harvest',?,?,?,'pending',?,?)",(identity,slug,coredb.encode({'actor':actor,'input':payload}),coredb.ledger.now(),cap)).lastrowid
+                        "VALUES ('treg','harvest',?,?,?,'pending',?,?)",(identity,slug,coredb.encode({'endpoint':endpoint,'input':params}),coredb.ledger.now(),cap)).lastrowid
     return dict(con.execute('SELECT * FROM provider_requests WHERE id=?',(rid,)).fetchone()),True
 
 
-def run_actor(actor: str, payload: dict, token: str, max_usd: float | None = None) -> tuple[list, dict]:
-    """Start an actor run, poll to completion, return (dataset items, final run record). Exits on failure."""
-    # Persist the request before POST, remote IDs before polling, and full data before parsing it.
+def run_call(endpoint: str, params: dict, cost_cap: float) -> tuple[dict, float]:
+    """One treg call under the harvest budget: claim, call, save the answer, record the charge. -> (result, charged_usd).
+    An identical completed call replays from SQLite at $0; a pending/unknown one is held until --retry-unknown."""
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     from src import coredb
     con = coredb.connect()
     slug = os.getenv('CORE_RUN_SLUG') or 'standalone'
     try:
-        request, start = claim_harvest(con, coredb, actor, payload, slug, max_usd)
-    except Exception:
-        con.close()
-        raise
-    old = request if not start else None
-    if old and old['status'] == 'complete':
-        record = con.execute("SELECT data FROM raw_records WHERE request_id=? AND record_key='dataset' ORDER BY id DESC LIMIT 1", (old['id'],)).fetchone()
-        if record:
-            con.close()
-            return json.loads(record[0]), {'id': old['remote_run_id'], 'defaultDatasetId': old['dataset_id'], 'usageTotalUsd': 0}
-    if old and old['status'] in ('pending', 'unknown') and not old['remote_run_id']:
-        con.close()
-        raise RuntimeError('Harvest submission outcome is unknown. Check Apify before starting another paid run.')
-    rid = request['id']
-    try:
-        if old and old['remote_run_id']:
-            run = get_run(old['remote_run_id'], token)
-        else:
-            run = post_run(actor, payload, token, max_usd)
-        run_id, ds_id = run['id'], run['defaultDatasetId']
-        coredb.finish_request(con, rid, 'running', run_id, ds_id)
-        print(f'  run_id={run_id} dataset={ds_id}')
-        deadline = time.monotonic() + 1800
-        while run['status'] not in ('SUCCEEDED', 'FAILED', 'ABORTED', 'TIMED-OUT'):
-            if time.monotonic() > deadline:
-                raise TimeoutError()
-            time.sleep(8)
-            run = get_run(run_id, token)
-            print(f"  status={run['status']}")
-        items = get_items(ds_id, token)
-        coredb.raw(con, rid, 'dataset', items)
-        for i, item in enumerate(items):
-            coredb.raw(con, rid, i, item)
-        coredb.finish_request(con, rid, 'complete' if run['status'] == 'SUCCEEDED' else 'error', run_id, ds_id)
-        if run['status'] != 'SUCCEEDED':
-            raise RuntimeError('Harvest did not succeed. Partial data is saved; reconcile the provider run before retrying.')
-        return items, run
-    except Exception:
-        row = con.execute('SELECT status FROM provider_requests WHERE id=?', (rid,)).fetchone()
-        if row and row[0] != 'error':
-            coredb.finish_request(con, rid, 'unknown')
-        raise RuntimeError('Harvest failed or outcome is unknown; stored request/run IDs must be checked before retrying.') from None
+        request, start = claim_harvest(con, coredb, endpoint, params, slug, cost_cap)
+        if not start:
+            if request['status'] == 'complete':
+                record = con.execute("SELECT data FROM raw_records WHERE request_id=? AND record_key='response' ORDER BY id DESC LIMIT 1", (request['id'],)).fetchone()
+                if record:
+                    return json.loads(record[0]), 0.0
+            raise RuntimeError('Harvest outcome is unknown. Check `treg audit` before starting another paid call (--retry-unknown).')
+        try:
+            result, status, charged = treg.fetch(con, request['id'], endpoint, params, cost_cap)
+        except treg.TregError as exc:
+            raise RuntimeError(f'Harvest failed or outcome is unknown ({exc}); the saved request must be checked before retrying.') from None
+        if status != 200:
+            raise RuntimeError(f'treg refused {endpoint} (HTTP {status}): {treg.error_text(result)}')
+        return result, charged
     finally:
         con.close()
 
 
 def tag_post_items(items: list, kind: str) -> list:
-    """Post-level actors omit `type`; build_engagers keys on it."""
+    """Legacy raw files omit `type`; build_engagers keys on it."""
     return [{**it, "type": kind} for it in items]
+
+
+def collect_reactions(pid: str, n: int) -> tuple[list, float]:
+    """One harvestapi page per call until n reactors are in hand or the pages run out -> (items[:n], charged_usd)."""
+    endpoint = treg.endpoint_id("reaction")
+    cap = treg.max_cost(endpoint)
+    items, cost, page = [], 0.0, 1
+    while len(items) < n:
+        print(f"Call: {endpoint} post=urn:li:activity:{pid} page={page} max cost ${cap:.4f}")
+        result, charged = run_call(endpoint, {"post": f"urn:li:activity:{pid}", "page": page}, cap)
+        got = treg.engagement_items(result, "reaction", pid)
+        items += got
+        cost += charged
+        if not got or page >= treg.total_pages(result):
+            break
+        page += 1
+    return items[:n], cost
+
+
+def collect_post(pid: str, max_reactions: int, max_comments: int) -> tuple[list, float]:
+    """Reactions and comments for one activity id -> (items, charged_usd)."""
+    items, cost = [], 0.0
+    if max_reactions > 0:
+        items, cost = collect_reactions(pid, max_reactions)
+    if max_comments > 0:
+        endpoint = treg.endpoint_id("comment")
+        cap = treg.max_cost(endpoint)
+        print(f"Call: {endpoint} post_id={pid} limit={max_comments} max cost ${cap:.4f}")
+        result, charged = run_call(endpoint, {"post_id": pid, "limit": max_comments}, cap)
+        items += treg.engagement_items(result, "comment", pid)
+        cost += charged
+    return items, cost
+
+
+def recent_posts(posts: list, posted_limit: str) -> list:
+    days = POSTED_DAYS.get(posted_limit)
+    if not days:
+        return posts
+    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    out = []
+    for p in posts:
+        try:
+            when = datetime.fromisoformat((p.get("posted_at") or "").replace("Z", "+00:00"))
+        except ValueError:
+            out.append(p); continue
+        if when >= cutoff:
+            out.append(p)
+    return out
 
 
 def main() -> None:
@@ -268,9 +251,9 @@ def main() -> None:
     src.add_argument("--profile", help="LinkedIn profile URL: harvest its recent posts")
     src.add_argument("--post", help="LinkedIn post URL (lnkd.in links accepted): harvest only this post")
     ap.add_argument("--slug", required=True, help="Slug for output directory")
-    ap.add_argument("--retry-unknown", action="store_true", help="Only after checking Apify; may incur another charge")
-    ap.add_argument("--max-usd", type=float, default=1.0, help="Total hard cap for collection actor runs")
-    ap.add_argument("--max-posts", type=int, default=0, help="Max posts to fetch (0 = all; profile mode only)")
+    ap.add_argument("--retry-unknown", action="store_true", help="Only after checking `treg audit`; may incur another charge")
+    ap.add_argument("--max-usd", type=float, default=1.0, help="Total hard cap for collection calls")
+    ap.add_argument("--max-posts", type=int, default=0, help="Max posts to fetch (0 = provider default of 10; profile mode only)")
     ap.add_argument("--max-reactions", type=int, default=100)
     ap.add_argument("--max-comments", type=int, default=50)
     ap.add_argument("--posted-limit", default="month", help="24h | week | month")
@@ -279,7 +262,7 @@ def main() -> None:
 
     if args.max_usd <= 0:
         ap.error("--max-usd must be positive")
-    token = load_token()
+    treg.ensure_configured()
     os.environ["CORE_RUN_SLUG"] = args.slug
     os.environ["CORE_HARVEST_BUDGET"] = str(args.max_usd)
     os.environ["CORE_RETRY_UNKNOWN"] = "1" if args.retry_unknown else "0"
@@ -288,44 +271,28 @@ def main() -> None:
 
     if args.post:
         post = resolve_post(args.post)
-        if not post:
-            sys.exit("--post must be a LinkedIn post URL (linkedin.com/posts/... or /feed/update/...) or an lnkd.in link to one")
-        items, cost = [], 0.0
-        for kind, actor in POST_ACTORS.items():
-            n = args.max_reactions if kind == "reaction" else args.max_comments
-            if n <= 0:
-                continue
-            # main mode: actor becomes a full profile (vanity URL, location, current company), +$0.002/engager
-            payload = {"posts": [post], "maxItems": n, "profileScraperMode": "main"}
-            cap = min(round(n * (POST_ITEM_USD + POST_PROFILE_USD) * 1.25 + 0.05, 2),
-                      args.max_usd * n / max(1, args.max_reactions + args.max_comments))
-            print(f"Run: {actor} on {post}")
-            print(f"  maxItems={n} spend cap=${cap:.2f}")
-            got, run = run_actor(actor, payload, token, cap)
-            items += tag_post_items(got, kind)
-            cost += float(run.get("usageTotalUsd") or 0)
-        post_ids = sorted({it.get("postId") for it in items if it.get("postId")}) or [post]
-        posts = [{"postId": pid, "url": post, "content": None, "engagement": None} for pid in post_ids]
+        pid = treg.post_id(post)
+        if not pid:
+            sys.exit("--post must be a LinkedIn post URL with an activity id (linkedin.com/posts/...-activity-<digits>-..., "
+                     "/feed/update/urn:li:activity:<digits>) or an lnkd.in link to one")
+        items, cost = collect_post(pid, args.max_reactions, args.max_comments)
+        posts = [{"postId": pid, "url": post, "content": None, "engagement": None}]
         source = post
     else:
-        payload = {
-            "targetUrls": [args.profile],
-            "maxPosts": args.max_posts,
-            "postedLimit": args.posted_limit,
-            "scrapeReactions": args.max_reactions > 0,
-            "maxReactions": args.max_reactions,
-            "scrapeComments": args.max_comments > 0,
-            "maxComments": args.max_comments,
-            "commentsPostedLimit": args.posted_limit,
-            "includeReposts": True,
-            "includeQuotePosts": True,
-        }
-        print(f"Run: {ACTOR} on {args.profile}")
-        print(f"  maxPosts={args.max_posts} maxReactions={args.max_reactions} "
-              f"maxComments={args.max_comments} postedLimit={args.posted_limit}")
-        items, run = run_actor(ACTOR, payload, token, args.max_usd)
-        cost = run.get("usageTotalUsd")
-        posts = build_posts(items)
+        endpoint = treg.endpoint_id("posts")
+        cap = treg.max_cost(endpoint)
+        print(f"Call: {endpoint} on {args.profile} limit={args.max_posts or 10} max cost ${cap:.4f}")
+        result, cost = run_call(endpoint, {"linkedin_url": args.profile, "limit": args.max_posts or 10}, cap)
+        posts = recent_posts(treg.posts(result), args.posted_limit)
+        if args.max_posts:
+            posts = posts[:args.max_posts]
+        items = []
+        for p in posts:
+            try:
+                got, charged = collect_post(p["postId"], args.max_reactions, args.max_comments)
+            except BudgetExceeded as exc:
+                print(f"  stopped: {exc}"); break
+            items += got; cost += charged
         source = args.profile
 
     engagers = build_engagers(items)
@@ -341,8 +308,8 @@ def main() -> None:
     (out_dir / "engagers.json").write_text(
         json.dumps(engagers, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    print(f"\n=== SUCCEEDED | usageTotalUsd=${cost} ===")
-    print(f"  dataset items     : {len(items)}")
+    print(f"\n=== SUCCEEDED | charged=${cost:.4f} ===")
+    print(f"  engagement rows   : {len(items)}")
     print(f"  posts             : {len(posts)}")
     print(f"  unique engagers   : {len(engagers)}")
     print(f"  engagers w/comment: {with_comments}")

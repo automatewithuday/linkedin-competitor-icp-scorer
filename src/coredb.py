@@ -33,7 +33,7 @@ CREATE TABLE IF NOT EXISTS core_runs (slug TEXT PRIMARY KEY, profile_version INT
 CREATE TABLE IF NOT EXISTS provider_requests (
  id INTEGER PRIMARY KEY, provider TEXT NOT NULL, purpose TEXT NOT NULL, identity TEXT NOT NULL,
  run_slug TEXT REFERENCES core_runs(slug), request_json TEXT NOT NULL, status TEXT NOT NULL, remote_run_id TEXT, dataset_id TEXT,
- submitted_at TEXT NOT NULL, completed_at TEXT, charge_cap REAL NOT NULL DEFAULT 0);
+ submitted_at TEXT NOT NULL, completed_at TEXT, charge_cap REAL NOT NULL DEFAULT 0, charged_usd REAL);
 CREATE INDEX IF NOT EXISTS request_identity ON provider_requests(provider,purpose,identity,id);
 CREATE TABLE IF NOT EXISTS raw_records (
  id INTEGER PRIMARY KEY, request_id INTEGER NOT NULL REFERENCES provider_requests(id), record_key TEXT NOT NULL,
@@ -45,6 +45,8 @@ CREATE TRIGGER IF NOT EXISTS immutable_raw_delete BEFORE DELETE ON raw_records
  BEGIN SELECT RAISE(ABORT, 'Raw records are immutable'); END;
 CREATE VIEW IF NOT EXISTS apify_records AS SELECT r.*,q.purpose,q.identity,q.remote_run_id,q.dataset_id,q.run_slug
  FROM raw_records r JOIN provider_requests q ON q.id=r.request_id WHERE q.provider='apify';
+CREATE VIEW IF NOT EXISTS treg_records AS SELECT r.*,q.purpose,q.identity,q.remote_run_id AS call_id,q.charged_usd,q.run_slug
+ FROM raw_records r JOIN provider_requests q ON q.id=r.request_id WHERE q.provider='treg';
 CREATE VIEW IF NOT EXISTS getleads_records AS SELECT r.*,q.purpose,q.identity,q.run_slug
  FROM raw_records r JOIN provider_requests q ON q.id=r.request_id WHERE q.provider='getleads';
 CREATE TABLE IF NOT EXISTS core_companies (id INTEGER PRIMARY KEY, name TEXT NOT NULL, identity_status TEXT NOT NULL);
@@ -123,6 +125,9 @@ def connect(path=None):
     con = ledger.connect(path)
     con.execute('PRAGMA foreign_keys=ON')
     con.execute('PRAGMA busy_timeout=30000')
+    columns={r['name'] for r in con.execute('PRAGMA table_info(provider_requests)')}
+    if columns and 'charged_usd' not in columns:
+        con.execute('ALTER TABLE provider_requests ADD COLUMN charged_usd REAL')  # pre-treg databases: the real charge per call
     con.executescript(SCHEMA)
     con.execute('PRAGMA user_version=2')
     con.commit()
@@ -131,7 +136,7 @@ def connect(path=None):
 
 def new_request(con, provider, purpose, identity, request=None, slug=None, status='pending'):
     # Store only caller-selected metadata, never headers, authentication or request URLs containing tokens.
-    safe = {k: v for k, v in (request or {}).items() if k in ('actor','input','source_file','attempt_id')}
+    safe = {k: v for k, v in (request or {}).items() if k in ('endpoint','actor','input','source_file','attempt_id')}
     if slug:
         con.execute('INSERT OR IGNORE INTO core_runs(slug,created_at) VALUES (?,?)',(slug,ledger.now()))
     rid = con.execute('INSERT INTO provider_requests(provider,purpose,identity,run_slug,request_json,status,submitted_at) '
@@ -208,7 +213,7 @@ def ingest_person(con, slug, e, raw_id):
            'reaction_types':e.get('reaction_types') or []}
     if previous:
         retained=False
-        for key in ('name','linkedin_url','location','headline','about'):
+        for key in ('name','linkedin_url','location','headline','about','comments','reaction_types'):
             if not facts.get(key) and previous['facts'].get(key):
                 facts[key]=previous['facts'][key];retained=True
         old_roles=previous['facts'].get('current_roles') or []

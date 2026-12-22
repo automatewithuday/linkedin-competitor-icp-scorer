@@ -1,11 +1,10 @@
-"""Bounded company enrichment with durable reservations and identity validation."""
+"""Bounded company enrichment (treg.linkedin.company.profile) with durable reservations and identity validation."""
 import json
 import os
 import re
-import time
 from datetime import datetime, timezone
 
-from . import coredb, enrich, getleads, harvest, ledger, qualify
+from . import coredb, enrich, getleads, ledger, qualify, treg
 from .evidence import company_url, domain
 
 
@@ -31,7 +30,7 @@ def normalize(item,url=''):
         'headcount':number_range(item.get('employeeCountRange')) or number_range(norm['size']),
         'headcount_source':'declared_band' if item.get('employeeCountRange') else 'reported_employee_count','industry':norm['industry'], 'location':norm['geo'],
         'description':str(item.get('description') or item.get('about') or '')[:6000], 'identity_status':'confirmed',
-        'source':'apify_company'}.items() if v is not None and v!=''}
+        'source':'treg_company'}.items() if v is not None and v!=''}
 
 
 def recent(request,days=30):
@@ -39,44 +38,34 @@ def recent(request,days=30):
     return 0<=(datetime.now(timezone.utc)-datetime.fromisoformat(request['completed_at'])).total_seconds()<days*86400
 
 
-def claim(con,slug,identity,payload,max_lookups,max_usd,cap,retry_unknown=False,purpose='company',actor=enrich.ACTOR):
+def claim(con,slug,identity,payload,max_lookups,max_usd,cap,retry_unknown=False,purpose='company',endpoint=treg.ENDPOINTS['company']):
     with con:
         con.execute('BEGIN IMMEDIATE')
         con.execute('INSERT OR IGNORE INTO core_runs(slug,created_at) VALUES (?,?)',(slug,ledger.now()))
-        old=con.execute("SELECT * FROM provider_requests WHERE provider='apify' AND purpose=? AND identity=? ORDER BY id DESC LIMIT 1",(purpose,identity)).fetchone()
+        old=con.execute("SELECT * FROM provider_requests WHERE provider='treg' AND purpose=? AND identity=? ORDER BY id DESC LIMIT 1",(purpose,identity)).fetchone()
         if old and old['status'] in ('pending','running','unknown') and not retry_unknown:return dict(old),False
         if old and old['status'] in ('complete','not_found') and recent(old):return dict(old),False
-        used=con.execute("SELECT COUNT(*),COALESCE(SUM(charge_cap),0) FROM provider_requests WHERE provider='apify' AND purpose=? AND run_slug=?",(purpose,slug)).fetchone()
+        used=con.execute("SELECT COUNT(*),COALESCE(SUM(charge_cap),0) FROM provider_requests WHERE provider='treg' AND purpose=? AND run_slug=?",(purpose,slug)).fetchone()
         if used[0]>=max_lookups or used[1]+cap>max_usd+1e-9:return None,False
         rid=con.execute('INSERT INTO provider_requests(provider,purpose,identity,run_slug,request_json,status,submitted_at,charge_cap) '
-            "VALUES ('apify',?,?,?,?,'pending',?,?)",(purpose,identity,slug,coredb.encode({'actor':actor,'input':payload}),ledger.now(),cap)).lastrowid
+            "VALUES ('treg',?,?,?,?,'pending',?,?)",(purpose,identity,slug,coredb.encode({'endpoint':endpoint,'input':payload}),ledger.now(),cap)).lastrowid
     return dict(con.execute('SELECT * FROM provider_requests WHERE id=?',(rid,)).fetchone()),True
 
 
-def fetch(con,request,token,cap,start):
-    rid=request['id'];remote=request['remote_run_id']
-    if not start and not remote:return None # unknown POST outcome: never blindly resubmit
+def fetch(con,request,cap,start):
+    """Complete a freshly claimed request through treg. -> (items, raw_id), or None when refused or still unknown."""
+    if not start:return None # an earlier unknown outcome: never blindly resubmit
+    rid=request['id'];metadata=json.loads(request['request_json'])
     try:
-        if start:
-            metadata=json.loads(request['request_json'])
-            run=harvest.post_run(metadata['actor'],metadata['input'],token,cap)
-            remote=run['id'];dataset=run['defaultDatasetId']
-            coredb.finish_request(con,rid,'running',remote,dataset)
-        else:run=harvest.get_run(remote,token)
-        deadline=time.monotonic()+1800
-        while run['status'] not in ('SUCCEEDED','FAILED','ABORTED','TIMED-OUT'):
-            if time.monotonic()>deadline:raise TimeoutError()
-            time.sleep(8);run=harvest.get_run(remote,token)
-        items=harvest.get_items(run['defaultDatasetId'],token)
-        # Even zero results are saved as a completed, reusable miss.
-        raw_id=coredb.raw(con,rid,'dataset',items)
-        if run['status']!='SUCCEEDED' or any(isinstance(i,dict) and i.get('error') for i in items):
-            coredb.finish_request(con,rid,'unknown',remote,run['defaultDatasetId']);return None
-        coredb.finish_request(con,rid,'complete' if items else 'not_found',remote,run['defaultDatasetId'])
-        return items,raw_id
-    except Exception as exc:
-        coredb.finish_request(con,rid,'unknown',remote)
+        result,status,_=treg.fetch(con,rid,metadata['endpoint'],metadata['input'],cap)
+    except Exception:
         raise RuntimeError('Company lookup outcome requires review; saved requests will not be silently resubmitted') from None
+    if status!=200:return None # refused with a known outcome (status 'error'); a later run may claim it again
+    # Even zero results are saved as a completed, reusable miss.
+    items=treg.items_for(metadata['endpoint'],result,metadata['input'].get('linkedin_url',''))
+    raw_id=coredb.raw(con,rid,'dataset',items)
+    coredb.finish_request(con,rid,'complete' if items else 'not_found')
+    return items,raw_id
 
 
 def company_url_for(con,co):
@@ -121,7 +110,7 @@ def attach(con,co,items,raw_id):
 
 def enrich_companies(con,v,slug,max_lookups=10,max_usd=0.25,dry_run=False,retry_unknown=False):
     co_ids={e['company_id'] for e in qualify.relationships(con,slug) if not qualify.early_excluded(con,v,e)}
-    token=os.getenv('APIFY_TOKEN') or os.getenv('APIFY_API_KEY');planned=0
+    endpoint=treg.endpoint_id('company');planned=0
     for co in sorted(co_ids):
         current=coredb.state(con,'company',co);url=company_url_for(con,co)
         if not current:continue
@@ -131,19 +120,19 @@ def enrich_companies(con,v,slug,max_lookups=10,max_usd=0.25,dry_run=False,retry_
         raw_date=con.execute('SELECT collected_at FROM raw_records WHERE id=?',(current['raw_id'],)).fetchone()[0]
         fresh=(datetime.now(timezone.utc)-datetime.fromisoformat(raw_date)).total_seconds()<30*86400
         if fresh and facts.get('identity_status')=='confirmed' and all(facts.get(k) not in (None,'',[]) for k in needed):continue
-        payload={'companies':[url]} if url else {'searches':[facts.get('name') or '']}
-        identity=url or 'unresolved:'+str(co);cap=0.02
+        if not url:continue # treg looks companies up by URL or handle; a name alone is never searched
+        payload={'linkedin_url':url};cap=treg.max_cost(endpoint)
         if dry_run:
             planned+=1;continue
-        request,start=claim(con,slug,identity,payload,max_lookups,max_usd,cap,retry_unknown)
+        request,start=claim(con,slug,url,payload,max_lookups,max_usd,cap,retry_unknown,'company',endpoint)
         if not request:continue
         if request['status'] in ('complete','not_found'):
             record=con.execute('SELECT * FROM raw_records WHERE request_id=? AND record_key=? ORDER BY id DESC LIMIT 1',(request['id'],'dataset')).fetchone()
             if record:attach(con,co,json.loads(record['data']),record['id'])
             continue
         if request['status']=='unknown' and not start:continue
-        if not token:raise ValueError('APIFY_TOKEN is required for a new company request')
-        result=fetch(con,request,token,cap,start)
+        treg.ensure_configured()
+        result=fetch(con,request,cap,start)
         if result:attach(con,co,*result)
     if dry_run:print(f'Company lookup candidates: {planned}; submission cap {max_lookups}; total hard cap ${max_usd:.2f}. No calls made.')
 

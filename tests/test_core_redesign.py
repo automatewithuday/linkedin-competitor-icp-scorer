@@ -12,14 +12,19 @@ import unittest
 from unittest.mock import patch
 
 import run as pipeline
-from src import common, company_stage, core, coredb, getleads, harvest, ledger, profiles, qualify, profile_stage
+from src import common, company_stage, core, coredb, getleads, harvest, ledger, profiles, qualify, profile_stage, treg
+
+
+def answer(output,row=None,charged=0.0,call_id='call_1'):
+    """A treg envelope shaped like the live one: {output, raw:{rows}, _treg}, returned by treg.request as (result, 200, usd, call_id)."""
+    return ({'output':output,'raw':{'rows':[row] if row else [],'tool':'fixture'},'_treg':{'served_by':'fixture','charged_micro':int(charged*1e6)}},200,charged,call_id)
 
 
 class CoreTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
         self.root=Path(self.tmp.name);self.path=self.root/'ledger.sqlite'
-        self.enterContext(patch.dict(os.environ,{'LEDGER_DB':str(self.path),'APIFY_TOKEN':'offline','CORE_RUN_SLUG':'test'}))
+        self.enterContext(patch.dict(os.environ,{'LEDGER_DB':str(self.path),'TREG_API_KEY':'offline','CORE_RUN_SLUG':'test'}))
         self.out=io.StringIO();self.enterContext(contextlib.redirect_stdout(self.out))
         self.con=coredb.connect();self.addCleanup(self.con.close)
         self.doc={'schema_version':2,'name':'buyers','business':{'website':'https://seller.example','one_liner':'Sales software'},
@@ -177,16 +182,19 @@ class CoreTests(unittest.TestCase):
 
     def test_two_people_share_one_company_assessment_and_enrichment(self):
         self.company(headcount=None,industry=None);self.person(1);self.person(2)
-        response=[{'id':'1','name':'Company 1','linkedinUrl':'https://www.linkedin.com/company/co1','employeeCount':100,'industry':'Software','website':'co1.example','description':'Software'}]
-        with patch.object(company_stage.harvest,'post_run',return_value={'id':'r1','defaultDatasetId':'d1','status':'SUCCEEDED'}) as post, \
-             patch.object(company_stage.harvest,'get_items',return_value=response):
+        response=answer({'name':'Company 1','linkedin_url':'https://www.linkedin.com/company/co1','website':'co1.example','description':'Software','employees':'51-200 employees'},
+                        {'name':'Company 1','url':'https://www.linkedin.com/company/co1','industry':'Software','employees':100,'size':'51-200 employees','about':'Software'},charged=0.00099)
+        with patch.object(treg,'request',return_value=response) as post:
             company_stage.enrich_companies(self.con,self.version(),'run')
             company_stage.enrich_companies(self.con,self.version(),'run')
         self.assertEqual(post.call_count,1)
+        self.assertEqual(post.call_args.args[0],'treg.linkedin.company.profile');self.assertEqual(post.call_args.args[1],{'linkedin_url':'https://www.linkedin.com/company/co1'})
+        facts=coredb.state(self.con,'company',1)['facts'];self.assertEqual((facts['industry'],facts['headcount']),('Software',{'min':51,'max':200}))
+        self.assertEqual(self.con.execute("SELECT charged_usd FROM provider_requests WHERE provider='treg'").fetchone()[0],0.00099)
         self.run_core()
         self.assertEqual(self.con.execute("SELECT COUNT(*) FROM current_assessments WHERE entity_type='company'").fetchone()[0],1)
         self.assertEqual(self.con.execute("SELECT COUNT(*) FROM current_assessments WHERE entity_type='person'").fetchone()[0],2)
-        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM apify_records").fetchone()[0],1)
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM treg_records WHERE record_key='dataset'").fetchone()[0],1)
 
     def test_company_search_requires_independent_identity_evidence(self):
         co=coredb.company(self.con,'Same Name',unresolved_key='a')
@@ -208,21 +216,22 @@ class CoreTests(unittest.TestCase):
 
     def test_unknown_paid_outcomes_and_cross_run_claims_do_not_resubmit(self):
         co=self.company(industry=None);self.person()
-        with patch.object(company_stage.harvest,'post_run',side_effect=RuntimeError('timeout')) as post:
+        with patch.object(treg,'request',side_effect=treg.TregError('timeout',unknown=True)) as post:
             with self.assertRaisesRegex(RuntimeError,'requires review'):company_stage.enrich_companies(self.con,self.version(),'run')
             company_stage.enrich_companies(self.con,self.version(),'run')
         self.assertEqual(post.call_count,1)
         other=coredb.connect(self.path);self.addCleanup(other.close)
-        old,start=company_stage.claim(other,'other','https://www.linkedin.com/company/co1',{'companies':['x']},10,1,0.02)
+        old,start=company_stage.claim(other,'other','https://www.linkedin.com/company/co1',{'linkedin_url':'x'},10,1,0.02)
         self.assertFalse(start);self.assertEqual(old['status'],'unknown')
         self.assertEqual(coredb.state(self.con,'company',co)['facts']['identity_status'],'confirmed')
 
     def test_budget_cap_survives_rerun(self):
         for i in (1,2):self.company(i,industry=None);self.person(i,co=i)
-        with patch.object(company_stage.harvest,'post_run',return_value={'id':'run','defaultDatasetId':'data','status':'SUCCEEDED'}) as post,patch.object(company_stage.harvest,'get_items',return_value=[]):
+        with patch.object(treg,'request',return_value=answer({'name':None})) as post:
             company_stage.enrich_companies(self.con,self.version(),'run',max_lookups=1)
             company_stage.enrich_companies(self.con,self.version(),'run',max_lookups=1)
         self.assertEqual(post.call_count,1)
+        self.assertEqual(self.con.execute("SELECT status FROM provider_requests WHERE provider='treg'").fetchone()[0],'not_found')
 
     def test_raw_survives_normalization_failure_and_restart(self):
         malformed={'ok':True,'results':'bad shape','provider_extra':{'work_email':'private@example.com','cellphone':'fictional'}}
@@ -236,13 +245,14 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(json.loads(other.execute("SELECT data FROM getleads_records WHERE record_key='response'").fetchone()[0]),malformed)
 
     def test_harvest_raw_is_saved_and_completed_request_replays_without_post(self):
-        actor={'id':'ACoAA1','name':'Person 1','extra':{'all':'retained'}}
-        items=[{'type':'reaction','actor':actor,'postId':'p'}]
-        with patch.object(harvest,'post_run',return_value={'id':'r','defaultDatasetId':'d','status':'SUCCEEDED'}) as post,patch.object(harvest,'get_items',return_value=items):
-            first,_=harvest.run_actor('actor',{'targetUrls':['example']},'offline',0.1)
-            second,_=harvest.run_actor('actor',{'targetUrls':['example']},'offline',0.1)
-        self.assertEqual(first,second);self.assertEqual(post.call_count,1)
-        self.assertEqual(json.loads(self.con.execute("SELECT data FROM apify_records WHERE record_key='dataset'").fetchone()[0]),items)
+        response=answer({'comments':[{'author':'Person 1','author_url':'https://www.linkedin.com/in/person1','text':'Great','extra':{'all':'retained'}}],'count':1},charged=0.00135)
+        with patch.object(treg,'request',return_value=response) as post:
+            first,cost=harvest.run_call('treg.linkedin.post.comments',{'post_id':'1','limit':5},0.0015)
+            second,replayed=harvest.run_call('treg.linkedin.post.comments',{'post_id':'1','limit':5},0.0015)
+        self.assertEqual(first,second);self.assertEqual(post.call_count,1);self.assertEqual((cost,replayed),(0.00135,0.0))
+        self.assertEqual(post.call_args.args[2],0.0015)  # X-Treg-Route-Max-Cost on every call
+        self.assertEqual(json.loads(self.con.execute("SELECT data FROM treg_records WHERE record_key='response'").fetchone()[0]),response[0])
+        self.assertEqual(self.con.execute("SELECT charged_usd,remote_run_id FROM provider_requests WHERE provider='treg'").fetchone()[:],(0.00135,'call_1'))
 
     def test_required_signals_hold_and_soft_signals_do_not(self):
         segment=copy.deepcopy(self.doc['segments'][0]);segment['signals']=[{'id':'hire','kind':'hiring_sdr','entity':'company',
@@ -307,7 +317,7 @@ class CoreTests(unittest.TestCase):
 
     def test_preflight_company_dry_run_never_calls_provider(self):
         self.company(industry=None);self.person()
-        with patch.object(company_stage.harvest,'post_run') as post,patch.object(getleads,'request') as gl:
+        with patch.object(treg,'request') as post,patch.object(getleads,'request') as gl:
             company_stage.enrich_companies(self.con,self.version(),'run',dry_run=True)
             company_stage.getleads_gaps(self.con,self.version(),'run',dry_run=True)
         post.assert_not_called();gl.assert_not_called()
@@ -346,28 +356,57 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(self.con.execute('SELECT COUNT(*) FROM assessments').fetchone()[0],count)
 
     def test_profile_resolution_saves_full_response_and_reuses_it(self):
-        self.company();self.person(linkedinUrl='',profile_evidence={})
-        items=[{'id':'ACoAA1','name':'Person 1','publicIdentifier':'person1','location':'United States',
-                'headline':'VP Sales','unknown_provider_field':'retained','currentPosition':[
-                    {'position':'VP Sales','companyName':'Company 1','companyId':'1','companyLinkedinUrl':'https://www.linkedin.com/company/co1'}]}]
-        with patch.object(harvest,'post_run',return_value={'id':'profile-run','defaultDatasetId':'profile-data','status':'SUCCEEDED'}) as post,patch.object(harvest,'get_items',return_value=items):
+        self.company();self.person(company='',profile_evidence={})
+        response=answer({'full_name':'Person 1','headline':'VP Sales','location':'United States','linkedin_url':'https://www.linkedin.com/in/person1','company':'Company 1','title':'VP Sales'},
+                        {'name':'Person 1','url':'https://www.linkedin.com/in/person1','current_company':'Company 1','current_company_url':'https://www.linkedin.com/company/co1',
+                         'unknown_provider_field':'retained','experience':[{'title':'VP Sales','company':'Company 1','is_current':True,'start_date':'2026'},
+                                                                           {'title':'AE','company':'Old Co','is_current':False,'end_date':'2024'}]},call_id='profile-call')
+        with patch.object(treg,'request',return_value=response) as post:
             profile_stage.enrich_profiles(self.con,'run')
             profile_stage.enrich_profiles(self.con,'run')
-        self.assertEqual(post.call_count,1)
+        self.assertEqual(post.call_count,1);self.assertEqual(post.call_args.args[:2],('treg.linkedin.user.profile',{'linkedin_url':'https://www.linkedin.com/in/person1'}))
         cid=self.con.execute('SELECT contact_id FROM core_run_contacts').fetchone()[0]
-        self.assertEqual(coredb.state(self.con,'person',cid)['facts']['current_roles'][0]['title'],'VP Sales')
-        self.assertIn('unknown_provider_field',self.con.execute("SELECT data FROM apify_records WHERE record_key='dataset'").fetchone()[0])
-        self.assertEqual(self.con.execute('SELECT run_id FROM lookups').fetchone()[0],'profile-run')
+        roles=coredb.state(self.con,'person',cid)['facts']['current_roles']
+        self.assertEqual([(r['title'],r['company'],r.get('company_linkedin_url')) for r in roles],[('VP Sales','Company 1','https://www.linkedin.com/company/co1')])
+        self.assertIn('unknown_provider_field',self.con.execute("SELECT data FROM treg_records WHERE record_key='response'").fetchone()[0])
+        self.assertEqual(self.con.execute('SELECT run_id FROM lookups').fetchone()[0],'profile-call')
         self.assertEqual(self.con.execute('PRAGMA foreign_key_check').fetchall(),[])
 
     def test_sample_zero_comments_does_not_submit_an_unlimited_comment_actor(self):
-        with patch('sys.argv',['harvest.py','--post','https://www.linkedin.com/posts/example-post/',
+        with patch('sys.argv',['harvest.py','--post','https://www.linkedin.com/posts/jane_example-post-activity-7000000000000000001-abcd/',
                               '--slug','sample','--output-dir',str(self.root),'--max-reactions','10','--max-comments','0']), \
-             patch.object(harvest,'run_actor',return_value=([],{'usageTotalUsd':0})) as run:
+             patch.object(harvest,'run_call',return_value=({'elements':[],'pagination':{'totalPages':0}},0.0)) as run:
             harvest.main()
         self.assertEqual(run.call_count,1)
-        self.assertEqual(run.call_args.args[0],harvest.POST_ACTORS['reaction'])
-        self.assertLessEqual(run.call_args.args[3],1.0)
+        self.assertEqual(run.call_args.args[:2],(treg.ENDPOINTS['reaction'],{'post':'urn:li:activity:7000000000000000001','page':1}))
+        self.assertLessEqual(run.call_args.args[2],1.0)
+
+    def test_opaque_reactor_is_resolved_by_profile_id_and_merged_with_the_same_commenter(self):
+        self.company()
+        commenter=self.person(1,id='https://www.linkedin.com/in/person1',comments=['Great post'],reaction_types=[]) # comments path: keyed by public URL, roles known
+        reactor=coredb.ingest_person(self.con,'run',{'id':'ACoAA1','name':'Person 1','linkedinUrl':'https://www.linkedin.com/in/ACoAA1',
+            'position':'VP Sales','posts_touched':['post1'],'reaction_types':['LIKE'],'comments':[]},self.raw_id)
+        self.assertNotEqual(commenter,reactor)
+        element={'id':'ACoAA1','publicIdentifier':'person1','linkedinUrl':'https://www.linkedin.com/in/person1','firstName':'Person','lastName':'1',
+                 'headline':'VP Sales','location':{'linkedinText':'United States'},'currentPosition':[{'position':'VP Sales','companyName':'Company 1',
+                 'companyUniversalName':'co1','companyLinkedinUrl':'https://www.linkedin.com/company/co1','companyId':'1',
+                 'startDate':{'month':None,'year':2026,'text':'2026'},'endDate':{'text':'Present'}}],'experience':[]}
+        response=({'element':element,'status':200,'_treg':{'charged_micro':4000}},200,0.004,'hv-call')
+        with patch.object(treg,'request',return_value=response) as post:
+            profile_stage.enrich_profiles(self.con,'run')
+            profile_stage.enrich_profiles(self.con,'run')
+        self.assertEqual(post.call_count,1)
+        self.assertEqual(post.call_args.args[:3],('harvestapi.linkedin.user.profile.main',{'main':'true','profileId':'ACoAA1'},0.004))
+        contacts=[r[0] for r in self.con.execute('SELECT contact_id FROM core_run_contacts WHERE run_slug=?',('run',))]
+        self.assertEqual(contacts,[commenter])
+        aliases={r[0] for r in self.con.execute('SELECT alias FROM aliases WHERE contact_id=?',(commenter,))}
+        self.assertEqual(aliases,{'id:ACoAA1','url:https://www.linkedin.com/in/person1'})
+        facts=coredb.state(self.con,'person',commenter)['facts']
+        self.assertEqual((facts['linkedin_url'],facts['comments'],facts['reaction_types']),('https://www.linkedin.com/in/person1',['Great post'],['LIKE']))
+        self.assertEqual([(r['company'],r.get('company_linkedin_url')) for r in facts['current_roles']],[('Company 1','https://www.linkedin.com/company/co1')])
+        self.assertEqual(self.con.execute("SELECT status,public_url,run_id FROM lookups WHERE opaque_id='ACoAA1'").fetchone()[:],('resolved','https://www.linkedin.com/in/person1','hv-call'))
+        self.assertEqual(self.con.execute("SELECT charged_usd FROM provider_requests WHERE purpose='profile'").fetchone()[0],0.004)
+        self.assertEqual(self.con.execute('PRAGMA foreign_key_check').fetchall(),[])
 
     def test_core_entrypoint_offline_export_and_summary(self):
         self.lock_fixture();self.company()
@@ -376,7 +415,7 @@ class CoreTests(unittest.TestCase):
                 'position':'VP Sales','company':'Company 1','location':'US','profile_evidence':{'current_roles':[
                     {'title':'VP Sales','company':'Company 1','company_id':'1','company_linkedin_url':'https://www.linkedin.com/company/co1'}]}}
         common.write_json(base/'engagers.json',[person]);common.write_json(base/'posts.json',[])
-        with patch.object(harvest,'post_run') as post,patch.object(getleads,'request') as gl:
+        with patch.object(treg,'request') as post,patch.object(getleads,'request') as gl:
             core.main(['--slug','run','--icp',str(self.profile_path),'--output-dir',str(self.root),
                        '--skip-harvest','--no-resolve','--no-enrich'])
         post.assert_not_called();gl.assert_not_called()
@@ -494,7 +533,7 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(len(doc['segments'][0]['company']),1)
 
     def test_dry_run_previews_harvest_caps_without_calls(self):
-        with patch.object(core.subprocess,'run') as provider,patch.object(harvest,'post_run') as post:
+        with patch.object(core.subprocess,'run') as provider,patch.object(treg,'request') as post:
             core.main(['--slug','preview','--icp',str(self.profile_path),'--output-dir',str(self.root),
                        '--post','https://www.linkedin.com/posts/x','--sample','--dry-run'])
         provider.assert_not_called();post.assert_not_called()

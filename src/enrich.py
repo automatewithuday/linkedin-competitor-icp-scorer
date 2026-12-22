@@ -1,9 +1,8 @@
-"""Company facts from Apify's LinkedIn company actor. The company stage calls this; `main` previews or runs it alone."""
+"""Company facts normalized from a company answer (treg.linkedin.company.profile, mapped by treg.company_item).
+The company stage calls this; `main` previews or runs it alone."""
 import argparse
 import sys
 from pathlib import Path
-
-ACTOR = "harvestapi~linkedin-company"
 
 
 def first(d: dict, *keys):
