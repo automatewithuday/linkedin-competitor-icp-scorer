@@ -25,8 +25,51 @@ class TregTests(unittest.TestCase):
         self.assertEqual(len(e), 1)
         self.assertEqual((e[0]['linkedinUrl'], e[0]['name'], e[0]['position']), ('https://www.linkedin.com/in/jane-doe', 'Jane', 'VP Sales'))
         self.assertEqual((e[0]['comments'], e[0]['posts_touched']), (['Great post'], ['7540536168615010305']))
-        reaction = treg.engagement_items({'output': {'reactions': [{'author_url': 'https://www.linkedin.com/in/bob', 'reaction_type': 'LIKE'}]}}, 'reaction', 'p')
-        self.assertEqual(harvest.build_engagers(reaction)[0]['reaction_types'], ['LIKE'])
+
+    def test_reactions_page_through_harvestapi_until_the_cap_and_keep_the_actor_id(self):
+        def page(ids, number, pages):
+            return {'pagination': {'totalElements': 5, 'totalPages': pages, 'pageNumber': number, 'pageSize': 2},
+                    'elements': [{'id': f'r{i}', 'reactionType': 'LIKE', 'postId': '7540536168615010305',
+                                  'actor': {'id': i, 'name': f'Name {i}', 'linkedinUrl': f'https://www.linkedin.com/in/{i}',
+                                            'position': 'VP Sales', 'pictureUrl': None}} for i in ids]}
+        with patch.object(harvest, 'run_call', side_effect=[(page(['ACoAA1', 'ACoAA2'], 1, 3), 0.004), (page(['ACoAA3', 'ACoAA4'], 2, 3), 0.004)]) as run:
+            items, cost = harvest.collect_post('7540536168615010305', 3, 0)
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(run.call_args_list[0].args[:2], ('harvestapi.linkedin.post.reactions', {'post': 'urn:li:activity:7540536168615010305', 'page': 1}))
+        self.assertEqual(run.call_args_list[1].args[1]['page'], 2)
+        self.assertEqual(([i['actor']['id'] for i in items], cost), (['ACoAA1', 'ACoAA2', 'ACoAA3'], 0.008))
+        e = harvest.build_engagers(items)[0]
+        self.assertEqual((e['id'], e['linkedinUrl'], e['position'], e['reaction_types']), ('ACoAA1', 'https://www.linkedin.com/in/ACoAA1', 'VP Sales', ['LIKE']))
+        # The last page stops paging even when fewer rows than asked came back.
+        with patch.object(harvest, 'run_call', return_value=(page(['ACoAA9'], 1, 1), 0.004)) as run:
+            items, _ = harvest.collect_post('1', 10, 0)
+        self.assertEqual((run.call_count, len(items)), (1, 1))
+        self.assertEqual(treg.engagement_items({'elements': [{'actor': {}}], 'pagination': {}}, 'reaction', '1'), [])
+
+    def test_harvestapi_profile_answer_maps_like_the_routed_one(self):
+        result = {'element': {'id': 'ACoAA1', 'publicIdentifier': 'jane-doe', 'linkedinUrl': 'https://www.linkedin.com/in/jane-doe',
+                              'firstName': 'Jane', 'lastName': 'Doe', 'headline': 'VP Sales', 'location': {'linkedinText': 'Austin, Texas, United States'},
+                              'currentPosition': [{'position': 'VP Sales', 'companyName': 'Acme', 'companyUniversalName': 'acme',
+                                                   'companyLinkedinUrl': 'https://www.linkedin.com/company/acme', 'companyId': '42',
+                                                   'startDate': {'month': 3, 'year': 2024, 'text': 'Mar 2024'}, 'endDate': {'text': 'Present'}}],
+                              'experience': []}}
+        [actor] = treg.items_for('harvestapi.linkedin.user.profile.main', result)
+        self.assertEqual(harvest.profile_fields(actor), ('https://www.linkedin.com/in/jane-doe', 'Austin, Texas, United States', 'Acme'))
+        role = evidence.profile_evidence(actor)['current_roles'][0]
+        self.assertEqual((actor['name'], role['company_linkedin_url'], role['company_id'], role['start_date']), ('Jane Doe', 'https://www.linkedin.com/company/acme', '42', 'Mar 2024'))
+        self.assertEqual(treg.items_for('harvestapi.linkedin.user.profile.main', {'element': None, 'status': 404}), [])
+
+    def test_provider_direct_endpoints_are_strict_get_query_calls(self):
+        envelope = json.dumps({'result': {'elements': [], 'pagination': {}}, '_treg': {'http_status': 200, 'call_id': 'h1', 'charged_micro': 4000}})
+        with patch.dict(os.environ, {'TREG_API_KEY': '', 'TREG_FREE': '1'}), patch.object(treg.subprocess, 'run') as run:
+            run.return_value.stdout = envelope; run.return_value.returncode = 0
+            treg.request(treg.endpoint_id('reaction'), {'post': 'urn:li:activity:1', 'page': 2}, 0.004)
+        args = run.call_args.args[0]
+        self.assertEqual(args[3], 'harvestapi.linkedin.post.reactions')  # never ':free': harvestapi has no free allowance
+        self.assertEqual(args[args.index('--method') + 1], 'GET')
+        self.assertEqual(args[args.index('-p') + 1:][::2][:2], ['post=urn:li:activity:1', 'page=2'])
+        self.assertNotIn('--data', args)
+        self.assertEqual(treg.max_cost('harvestapi.linkedin.user.profile.main'), 0.004)
 
     def test_profile_answer_maps_to_current_roles_with_company_identity(self):
         result = {'output': {'full_name': 'Bill', 'headline': 'Chair', 'location': 'Seattle, Washington, United States',

@@ -1,8 +1,9 @@
 """Harvest LinkedIn post engagers through treg.
 
---post URL:    treg.linkedin.post.reactions + treg.linkedin.post.comments on that ONE post (lnkd.in links resolved).
+--post URL:    harvestapi.linkedin.post.reactions (paged, 50 a page) + treg.linkedin.post.comments on that ONE post (lnkd.in links resolved).
 --profile URL: treg.linkedin.user.posts for the profile's recent posts, then reactions + comments per post.
-Engagers carry the public URL, name and headline; the profile stage resolves current employment later.
+Commenters carry the public URL, name and headline; reactors carry the opaque /in/ACoAA id, name and position.
+The profile stage resolves current employment (and the public URL for reactors) later.
 Both emit:
   - <output-dir>/<slug>/posts.json     : the posts collected
   - <output-dir>/<slug>/engagers.json  : unique engagers keyed by public URL
@@ -196,17 +197,34 @@ def tag_post_items(items: list, kind: str) -> list:
     return [{**it, "type": kind} for it in items]
 
 
+def collect_reactions(pid: str, n: int) -> tuple[list, float]:
+    """One harvestapi page per call until n reactors are in hand or the pages run out -> (items[:n], charged_usd)."""
+    endpoint = treg.endpoint_id("reaction")
+    cap = treg.max_cost(endpoint)
+    items, cost, page = [], 0.0, 1
+    while len(items) < n:
+        print(f"Call: {endpoint} post=urn:li:activity:{pid} page={page} max cost ${cap:.4f}")
+        result, charged = run_call(endpoint, {"post": f"urn:li:activity:{pid}", "page": page}, cap)
+        got = treg.engagement_items(result, "reaction", pid)
+        items += got
+        cost += charged
+        if not got or page >= treg.total_pages(result):
+            break
+        page += 1
+    return items[:n], cost
+
+
 def collect_post(pid: str, max_reactions: int, max_comments: int) -> tuple[list, float]:
     """Reactions and comments for one activity id -> (items, charged_usd)."""
     items, cost = [], 0.0
-    for kind, n in (("reaction", max_reactions), ("comment", max_comments)):
-        if n <= 0:
-            continue
-        endpoint = treg.endpoint_id(kind)
+    if max_reactions > 0:
+        items, cost = collect_reactions(pid, max_reactions)
+    if max_comments > 0:
+        endpoint = treg.endpoint_id("comment")
         cap = treg.max_cost(endpoint)
-        print(f"Call: {endpoint} post_id={pid} limit={n} max cost ${cap:.4f}")
-        result, charged = run_call(endpoint, {"post_id": pid, "limit": n}, cap)
-        items += treg.engagement_items(result, kind, pid)
+        print(f"Call: {endpoint} post_id={pid} limit={max_comments} max cost ${cap:.4f}")
+        result, charged = run_call(endpoint, {"post_id": pid, "limit": max_comments}, cap)
+        items += treg.engagement_items(result, "comment", pid)
         cost += charged
     return items, cost
 

@@ -65,26 +65,26 @@ Every provider call goes through treg with an `X-Treg-Route-Max-Cost` cap, is lo
 | Endpoint | Used for | List price |
 |---|---|---|
 | `treg.linkedin.post.comments` | commenters on a post | $0.00135 to $0.0295 |
-| `treg.linkedin.post.reactions` | reactors on a post | $0.0295 listed, but no working route on 22 December 2026 (see below) |
+| `harvestapi.linkedin.post.reactions` | reactors on a post, 50 a page | $0.004 per page |
 | `treg.linkedin.user.posts` | a profile's recent posts (`--profile`) | $0.00099 to $0.004 |
-| `treg.linkedin.user.profile` | current employment per engager | about $0.0014 |
+| `treg.linkedin.user.profile` | current employment per commenter (public URL) | about $0.0014 |
+| `harvestapi.linkedin.user.profile.main` | public URL and current employment per reactor (opaque id) | $0.004 per person |
 | `treg.linkedin.company.profile` | company facts, once per company | about $0.001 |
 
-Each endpoint has a daily free allowance (200 calls for posts, comments, reactions and companies; 30 for profiles). `TREG_FREE=1` uses it. Defaults per run: harvest $1 (sample $0.10), 10 profile lookups under $0.25, 10 company lookups under $0.25.
+Reactions use the harvestapi endpoint directly, not the routed `treg.linkedin.post.reactions` id: on 22 December 2026 the routed id's only unpaused provider refused every call (`route_failed`, capability deprecated upstream) and its cheaper provider was paused. harvestapi returns reactors under opaque `/in/ACoAA...` ids, which the routed profile endpoint cannot resolve, so the profile stage resolves those through `harvestapi.linkedin.user.profile.main` by `profileId` and stores the public URL and current roles the same way as a routed profile answer. A person who both reacted and commented becomes one contact once the opaque id and the public URL are linked.
 
-Try it for nothing: `TREG_FREE=1 TREG_MAX_COST=0.001` runs everything inside the daily free allowance. Checked on 22 December 2026: one public post, 5 comments collected, 5 profiles resolved, 2 of 5 current employers carried a company URL and were enriched, 8 treg calls, $0.0000 charged.
+Routed endpoints have a daily free allowance (200 calls for posts, comments and companies; 30 for profiles). `TREG_FREE=1` uses it. The two harvestapi endpoints have no free allowance and are always paid. Defaults per run: harvest $1 (sample $0.10), 10 profile lookups under $0.25, 10 company lookups under $0.25.
 
-Paid run on 22 December 2026 (same post, default caps, no `TREG_FREE`), charges summed from `charged_usd` in the ledger:
+Try it for nothing: `TREG_FREE=1 TREG_MAX_COST=0.001` with `--max-reactions 0` runs the comments path inside the daily free allowance. Checked on 22 December 2026: one public post, 5 comments collected, 5 profiles resolved, 2 of 5 current employers carried a company URL and were enriched, 8 treg calls, $0.0000 charged.
+
+Paid sample run on 22 December 2026 (`--sample`: one post, 10 reactions, no comments, default lookup caps), charges summed from `charged_usd` in the ledger:
 
 | Endpoint | Calls | Rows | Charged |
 |---|---|---|---|
-| `treg.linkedin.post.comments` | 1 | 5 comments, 5 engagers with public URLs | $0.00135 |
-| `treg.linkedin.post.reactions` | 3 attempts | 0 | $0 (every attempt refused with `route_failed`, nothing charged) |
-| `treg.linkedin.user.profile` | 0 new | 5 resolved, all replayed from the morning's rows at $0 | $0 |
-| `treg.linkedin.company.profile` | 0 new | 2 enriched, both replayed at $0 | $0 |
+| `harvestapi.linkedin.post.reactions` | 1 page | 50 reactors returned, 10 kept (3,222 on the post, 65 pages) | $0.004 |
+| `harvestapi.linkedin.user.profile.main` | 10 | 10 of 10 opaque ids resolved to public URLs, 8 with current roles, 5 with a company URL | $0.040 |
+| `treg.linkedin.company.profile` | 5 | 5 companies enriched | $0.00495 |
 
-Total charged through the tool: $0.00135. Two probes outside the tool added $0.00437: a direct `harvestapi.linkedin.post.reactions` call ($0.004, 50 reactions returned) and one profile lookup on a reactor's opaque `ACoAA` id ($0.00037, no match). Full detail in [docs/VALIDATION.md](docs/VALIDATION.md).
-
-Reactions cannot be collected through treg today: the routed endpoint's only unpaused route (justoneapi) answers `code=300` and its own docs mark the capability deprecated, and the $0.0015 fetchinio route is paused. The harvestapi sibling works but identifies reactors by opaque id only, which the profile endpoint cannot resolve, so wiring it in would add names and headlines, not resolvable people. Comments remain the working path.
+Total charged: $0.04895. A comments-only paid run the same day measured `treg.linkedin.post.comments` at $0.00135 for one call of 5 comments. Full detail in [docs/VALIDATION.md](docs/VALIDATION.md).
 
 [Commands and data model](docs/OPERATIONS.md) · [Example ICP](examples/client-profile.example.yaml) · [Example export](examples/all_leads.core.sample.csv) · [Live sample validation](docs/VALIDATION.md)

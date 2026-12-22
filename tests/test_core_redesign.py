@@ -375,11 +375,38 @@ class CoreTests(unittest.TestCase):
     def test_sample_zero_comments_does_not_submit_an_unlimited_comment_actor(self):
         with patch('sys.argv',['harvest.py','--post','https://www.linkedin.com/posts/jane_example-post-activity-7000000000000000001-abcd/',
                               '--slug','sample','--output-dir',str(self.root),'--max-reactions','10','--max-comments','0']), \
-             patch.object(harvest,'run_call',return_value=({'output':{'reactions':[],'count':0}},0.0)) as run:
+             patch.object(harvest,'run_call',return_value=({'elements':[],'pagination':{'totalPages':0}},0.0)) as run:
             harvest.main()
         self.assertEqual(run.call_count,1)
-        self.assertEqual(run.call_args.args[:2],(treg.ENDPOINTS['reaction'],{'post_id':'7000000000000000001','limit':10}))
+        self.assertEqual(run.call_args.args[:2],(treg.ENDPOINTS['reaction'],{'post':'urn:li:activity:7000000000000000001','page':1}))
         self.assertLessEqual(run.call_args.args[2],1.0)
+
+    def test_opaque_reactor_is_resolved_by_profile_id_and_merged_with_the_same_commenter(self):
+        self.company()
+        commenter=self.person(1,id='https://www.linkedin.com/in/person1',comments=['Great post'],reaction_types=[]) # comments path: keyed by public URL, roles known
+        reactor=coredb.ingest_person(self.con,'run',{'id':'ACoAA1','name':'Person 1','linkedinUrl':'https://www.linkedin.com/in/ACoAA1',
+            'position':'VP Sales','posts_touched':['post1'],'reaction_types':['LIKE'],'comments':[]},self.raw_id)
+        self.assertNotEqual(commenter,reactor)
+        element={'id':'ACoAA1','publicIdentifier':'person1','linkedinUrl':'https://www.linkedin.com/in/person1','firstName':'Person','lastName':'1',
+                 'headline':'VP Sales','location':{'linkedinText':'United States'},'currentPosition':[{'position':'VP Sales','companyName':'Company 1',
+                 'companyUniversalName':'co1','companyLinkedinUrl':'https://www.linkedin.com/company/co1','companyId':'1',
+                 'startDate':{'month':None,'year':2026,'text':'2026'},'endDate':{'text':'Present'}}],'experience':[]}
+        response=({'element':element,'status':200,'_treg':{'charged_micro':4000}},200,0.004,'hv-call')
+        with patch.object(treg,'request',return_value=response) as post:
+            profile_stage.enrich_profiles(self.con,'run')
+            profile_stage.enrich_profiles(self.con,'run')
+        self.assertEqual(post.call_count,1)
+        self.assertEqual(post.call_args.args[:3],('harvestapi.linkedin.user.profile.main',{'main':'true','profileId':'ACoAA1'},0.004))
+        contacts=[r[0] for r in self.con.execute('SELECT contact_id FROM core_run_contacts WHERE run_slug=?',('run',))]
+        self.assertEqual(contacts,[commenter])
+        aliases={r[0] for r in self.con.execute('SELECT alias FROM aliases WHERE contact_id=?',(commenter,))}
+        self.assertEqual(aliases,{'id:ACoAA1','url:https://www.linkedin.com/in/person1'})
+        facts=coredb.state(self.con,'person',commenter)['facts']
+        self.assertEqual((facts['linkedin_url'],facts['comments'],facts['reaction_types']),('https://www.linkedin.com/in/person1',['Great post'],['LIKE']))
+        self.assertEqual([(r['company'],r.get('company_linkedin_url')) for r in facts['current_roles']],[('Company 1','https://www.linkedin.com/company/co1')])
+        self.assertEqual(self.con.execute("SELECT status,public_url,run_id FROM lookups WHERE opaque_id='ACoAA1'").fetchone()[:],('resolved','https://www.linkedin.com/in/person1','hv-call'))
+        self.assertEqual(self.con.execute("SELECT charged_usd FROM provider_requests WHERE purpose='profile'").fetchone()[0],0.004)
+        self.assertEqual(self.con.execute('PRAGMA foreign_key_check').fetchall(),[])
 
     def test_core_entrypoint_offline_export_and_summary(self):
         self.lock_fixture();self.company()

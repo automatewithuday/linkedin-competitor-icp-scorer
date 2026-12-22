@@ -5,7 +5,10 @@ Every call carries X-Treg-Route-Max-Cost. Every call is a provider_requests row 
 raw_records and the real charge (x-treg-cost-micro / _treg.charged_micro) in charged_usd; the stages replay a completed
 identical call from SQLite at $0 and reserve the per-call cap against their budget before calling.
 
-TREG_FREE=1 appends ':free' to every endpoint id while the daily free allowance lasts. TREG_MAX_COST overrides the per-call cap.
+Reactions and opaque-id profile resolution call harvestapi directly (GET with query params, no routed sibling): the routed
+reactions id has no working provider and the routed profile endpoint misses on opaque ACoAA ids.
+TREG_FREE=1 appends ':free' to every routed endpoint id while the daily free allowance lasts (harvestapi calls are always paid).
+TREG_MAX_COST overrides the per-call cap.
 """
 import json
 import os
@@ -14,6 +17,7 @@ import shutil
 import subprocess
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 try:
@@ -22,13 +26,13 @@ except ImportError:
     from common import linkedin_url
 
 BASE = 'https://treg.to/call/'
-ENDPOINTS = {'reaction': 'treg.linkedin.post.reactions', 'comment': 'treg.linkedin.post.comments',
+ENDPOINTS = {'reaction': 'harvestapi.linkedin.post.reactions', 'comment': 'treg.linkedin.post.comments',
              'posts': 'treg.linkedin.user.posts', 'profile': 'treg.linkedin.user.profile',
-             'company': 'treg.linkedin.company.profile'}
-# Catalog list prices on 2026-12-22: the default X-Treg-Route-Max-Cost per call. Reactions have one live route at $0.0295.
-PRICE_USD = {'treg.linkedin.post.reactions': 0.03, 'treg.linkedin.post.comments': 0.0015,
+             'profile_id': 'harvestapi.linkedin.user.profile.main', 'company': 'treg.linkedin.company.profile'}
+# Catalog list prices on 2026-12-22: the default X-Treg-Route-Max-Cost per call. harvestapi is a flat $0.004 per call (page of 50).
+PRICE_USD = {'harvestapi.linkedin.post.reactions': 0.004, 'treg.linkedin.post.comments': 0.0015,
              'treg.linkedin.user.posts': 0.004, 'treg.linkedin.user.profile': 0.0015,
-             'treg.linkedin.company.profile': 0.002}
+             'harvestapi.linkedin.user.profile.main': 0.004, 'treg.linkedin.company.profile': 0.002}
 
 
 class TregError(RuntimeError):
@@ -44,7 +48,12 @@ def post_id(url):
 
 
 def endpoint_id(name):
-    return ENDPOINTS[name] + (':free' if os.getenv('TREG_FREE') == '1' else '')
+    return ENDPOINTS[name] + (':free' if os.getenv('TREG_FREE') == '1' and routed(ENDPOINTS[name]) else '')
+
+
+def routed(endpoint):
+    """treg.* ids take a JSON body; provider-direct ids (harvestapi.*) are strict GET query endpoints."""
+    return endpoint.startswith('treg.')
 
 
 def max_cost(endpoint):
@@ -64,8 +73,11 @@ def request(endpoint, params, cost_cap):
 
 
 def _cli(endpoint, params, cost_cap):
-    args = ['treg', '--json', 'call', endpoint, '--method', 'POST', '--data', json.dumps(params),
-            '-H', f'X-Treg-Route-Max-Cost: {cost_cap}']
+    args = ['treg', '--json', 'call', endpoint, '-H', f'X-Treg-Route-Max-Cost: {cost_cap}']
+    if routed(endpoint):
+        args += ['--method', 'POST', '--data', json.dumps(params)]
+    else:
+        args += ['--method', 'GET'] + [a for k, v in params.items() for a in ('-p', f'{k}={v}')]
     try:
         p = subprocess.run(args, capture_output=True, text=True, timeout=180)
     except (OSError, subprocess.TimeoutExpired):
@@ -81,8 +93,12 @@ def _cli(endpoint, params, cost_cap):
 def _rest(endpoint, params, cost_cap, retries=3):
     headers = {'X-Treg-Token': os.environ['TREG_API_KEY'], 'Content-Type': 'application/json',
                'X-Treg-Route-Max-Cost': str(cost_cap)}
+    if routed(endpoint):
+        url, body, method = BASE + endpoint, json.dumps(params).encode(), 'POST'
+    else:
+        url, body, method = BASE + endpoint + '?' + urllib.parse.urlencode(params), None, 'GET'
     for attempt in range(retries + 1):
-        req = urllib.request.Request(BASE + endpoint, data=json.dumps(params).encode(), headers=headers, method='POST')
+        req = urllib.request.Request(url, data=body, headers=headers, method=method)
         try:
             with urllib.request.urlopen(req, timeout=180) as r:
                 return _answer(r.read(), r.status, r.headers)
@@ -143,12 +159,17 @@ def first_row(result):
 
 
 def engagement_items(result, kind, pid):
-    """Comment / reaction rows -> harvest items (type, actor, postId, commentary / reactionType), keyed by the public URL."""
-    # ponytail: reaction row keys are assumed to be the comment row's (author, author_url, author_headline) plus
-    # reaction_type. Unverified: on 2026-12-22 the routed reactions endpoint had no working route (justoneapi deprecated
-    # the capability, fetchinio paused), so no live reaction row has been seen. Unknown keys fall back to the alternatives below.
+    """Comment / reaction rows -> harvest items (type, actor, postId, commentary / reactionType).
+    Comments (routed) are keyed by the public URL; reactions (harvestapi) by the actor id, their URL is the opaque /in/ACoAA form."""
     items = []
-    for row in output(result).get('comments' if kind == 'comment' else 'reactions') or []:
+    if kind == 'reaction':
+        for el in (result.get('elements') if isinstance(result, dict) else None) or []:
+            actor = el.get('actor') if isinstance(el, dict) and isinstance(el.get('actor'), dict) else {}
+            if actor.get('id'):
+                items.append({'type': 'reaction', 'postId': pid, 'reactionType': el.get('reactionType'),
+                              'actor': {k: actor.get(k) for k in ('id', 'name', 'linkedinUrl', 'position', 'pictureUrl')}})
+        return items
+    for row in output(result).get('comments') or []:
         if not isinstance(row, dict):
             continue
         url = linkedin_url(row.get('author_url') or row.get('profile_url') or row.get('linkedin_url') or row.get('url') or '')
@@ -156,13 +177,21 @@ def engagement_items(result, kind, pid):
             continue
         actor = {'id': url, 'name': row.get('author') or row.get('name'), 'linkedinUrl': url,
                  'headline': row.get('author_headline') or row.get('headline'), 'pictureUrl': row.get('author_avatar')}
-        item = {'type': kind, 'actor': actor, 'postId': pid}
-        if kind == 'comment':
-            item['commentary'] = row.get('text')
-        else:
-            item['reactionType'] = row.get('reaction_type') or row.get('type')
-        items.append(item)
+        items.append({'type': 'comment', 'actor': actor, 'postId': pid, 'commentary': row.get('text')})
     return items
+
+
+def total_pages(result):
+    pages = (result.get('pagination') or {}).get('totalPages') if isinstance(result, dict) else None
+    return pages if isinstance(pages, int) else 1
+
+
+def harvest_actor(result):
+    """harvestapi profile answer ({element: {...}}) -> the actor shape evidence.profile_evidence reads. {} on a miss."""
+    el = result.get('element') if isinstance(result, dict) and isinstance(result.get('element'), dict) else {}
+    if not el.get('id'):
+        return {}
+    return el | {'name': ' '.join(part for part in (el.get('firstName'), el.get('lastName')) if part)}
 
 
 def posts(result):
@@ -213,5 +242,10 @@ def company_item(result, url=''):
 def items_for(endpoint, result, url=''):
     """The 'dataset' items a profile or company request yields; [] is a completed miss."""
     base = endpoint.split(':')[0]
-    item = company_item(result, url) if base == ENDPOINTS['company'] else profile_actor(result, url)
+    if base == ENDPOINTS['company']:
+        item = company_item(result, url)
+    elif base == ENDPOINTS['profile_id']:
+        item = harvest_actor(result)
+    else:
+        item = profile_actor(result, url)
     return [item] if item else []

@@ -1,5 +1,21 @@
 # Qualification core: live sample validation
 
+## 22 December 2026: reactions through harvestapi, paid sample run
+
+The routed `treg.linkedin.post.reactions` id is not used: its only unpaused provider refuses every call (see the paid run below) and the alternative provider is paused. Reactions now come from `harvestapi.linkedin.post.reactions` directly (GET, `post=urn:li:activity:<id>`, `page=N`, 50 reactors a page, flat $0.004 a page). Reactors arrive under opaque `/in/ACoAA...` ids, so the profile stage resolves each one through `harvestapi.linkedin.user.profile.main` by `profileId` ($0.004 a person), which returns the public URL and the current positions with company URLs. The routed profile endpoint and anyapi both miss on opaque ids, so they are not tried for them.
+
+Run: `run.py --sample --post <the same public post>` on a fresh slug, owner-approved budget $0.25. Charges summed from `charged_usd` in the ledger:
+
+| Endpoint | Calls | Result | Charged |
+|---|---|---|---|
+| `harvestapi.linkedin.post.reactions` | 1 (page 1 of 65) | 50 reactors returned, 10 kept by the sample cap; `pagination.totalElements` 3,222 | $0.004 |
+| `harvestapi.linkedin.user.profile.main` | 10 | 10 of 10 opaque ids resolved to a public URL; 8 carried current positions; 5 of those carried a company page URL | $0.040 |
+| `treg.linkedin.company.profile` | 5 | 5 companies enriched, about $0.00099 each | $0.00495 |
+
+Total: $0.04895 of the $0.25 budget. 16 provider rows for the slug, all `complete`, each with its call id and real charge; `lookups` holds 10 resolved opaque ids for reuse across runs. Export: 10 `all_leads.csv` rows, all `needs_review` (the example ICP is not calibrated), `qualified_leads.csv` header only.
+
+What this verifies: the reaction element mapping (`elements[].reactionType`, `elements[].actor.{id,name,linkedinUrl,position}`), paging fields (`pagination.totalPages`), the opaque-id profile mapping (`element.{publicIdentifier,linkedinUrl,currentPosition[]}`) and both harvestapi prices. Not exercised in this run: a person who both reacted and commented (the sample collects no comments); the merge of that case is covered by the offline tests.
+
 ## 22 December 2026: treg data layer, paid run
 
 The same public post as the free-tier check below, run again without `TREG_FREE` and with the tool's default caps (reactions $0.03 a call, comments $0.0015, profiles $0.0015, companies $0.002; 10 profile and 10 company lookups under $0.25 each). Owner-approved budget for the whole run: $1.
@@ -20,8 +36,7 @@ Spent in total: $0.00572 of the $1 budget.
 What this verifies and what it does not:
 
 - Verified live, paid: the comment row mapping (`author`, `author_url`, `author_headline`, `text`) and the comments price.
-- Still unverified: the reaction row mapping in `treg.engagement_items`. No routed reactions row has ever been returned, so the assumed keys (`author_url`, `reaction_type`) stay an assumption; the code comment says so. The harvestapi shape above is what a direct fallback would have to map (nested `actor`, `reactionType`), and it would yield opaque ids only.
-- Decision left to the owner: whether to add harvestapi as a direct reactions fallback ($0.004 a page, names and headlines without resolvable profiles), or to keep comments as the only engagement source until treg has a working routed reactions provider.
+- Superseded the same day: reactions moved to harvestapi directly and opaque ids are resolved through `harvestapi.linkedin.user.profile.main` (section above). The routed reactions id is no longer called.
 
 ## 22 December 2026: treg data layer, free tier
 

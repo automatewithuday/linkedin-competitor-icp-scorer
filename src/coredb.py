@@ -213,7 +213,7 @@ def ingest_person(con, slug, e, raw_id):
            'reaction_types':e.get('reaction_types') or []}
     if previous:
         retained=False
-        for key in ('name','linkedin_url','location','headline','about'):
+        for key in ('name','linkedin_url','location','headline','about','comments','reaction_types'):
             if not facts.get(key) and previous['facts'].get(key):
                 facts[key]=previous['facts'][key];retained=True
         old_roles=previous['facts'].get('current_roles') or []

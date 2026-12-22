@@ -74,8 +74,8 @@ Default durable limits:
 
 | Stage | Limit |
 |---|---|
-| Engagement harvest | $1 combined hard cap; sample cap $0.10; one call per post per kind at the catalog price (comments $0.0015, reactions $0.03) |
-| Person/profile resolution | 10 lookups, $0.25 reserved hard cap total; $0.0015 reserved per call |
+| Engagement harvest | $1 combined hard cap; sample cap $0.10; one comments call per post ($0.0015) and one reactions call per page of 50 ($0.004) |
+| Person/profile resolution | 10 lookups, $0.25 reserved hard cap total; $0.0015 reserved per public URL, $0.004 per opaque reactor id |
 | Company enrichment | 10 lookups, $0.25 reserved hard cap total; $0.002 reserved per call |
 | GetLeads, when requested | 100 submitted identities per slug |
 
